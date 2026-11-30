@@ -547,7 +547,7 @@ if results:
         c1, c2, c3, c4 = st.columns([2, 2, 2, 2])
         with c1:
             st.write(f"**{r['Coin']}**")
-            st.caption(f"{r['Signal']} | Score: {r['Score']} | {r['Priority']}")
+            st.caption(f"{r.get('Signal', 'WAIT')} | Score: {r.get('Score', 0)} | {r.get('Priority', '')}")
         with c2:
             st.write(f"Price: {r['Price']:.8f}")
         with c3:
