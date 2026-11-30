@@ -38,7 +38,8 @@ def default_state():
         "history": {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": [], "Liquidity Sweep Pro": []},
         "monitor_messages": [],
         "settings": {"target_pct": 0.30, "stop_pct": 0.20, "amount": 1000.0, "fee_pct": 0.10,
-                     "exit_mode": "Fixed TP/SL", "trail_activation_pct": 0.30, "trail_distance_pct": 0.30}
+                     "exit_mode": "Fixed TP/SL", "trail_activation_pct": 0.30, "trail_distance_pct": 0.30,
+                     "liquidity_coins": COINS.copy()}
     }
 
 def load_saved_state():
@@ -74,6 +75,7 @@ def save_state_to_db():
             "exit_mode": st.session_state.get("setting_exit_mode", "Fixed TP/SL"),
             "trail_activation_pct": float(st.session_state.get("setting_trail_activation_pct", 0.30)),
             "trail_distance_pct": float(st.session_state.get("setting_trail_distance_pct", 0.30)),
+            "liquidity_coins": list(st.session_state.get("liquidity_selected_coins", COINS)),
         }
     }
     with db_connect() as conn:
@@ -102,6 +104,7 @@ if "persistence_initialized" not in st.session_state:
     st.session_state.setting_exit_mode = saved["settings"].get("exit_mode", "Fixed TP/SL")
     st.session_state.setting_trail_activation_pct = saved["settings"].get("trail_activation_pct", 0.30)
     st.session_state.setting_trail_distance_pct = saved["settings"].get("trail_distance_pct", 0.30)
+    st.session_state.liquidity_selected_coins = saved["settings"].get("liquidity_coins", COINS.copy())
     st.session_state.persistence_initialized = True
 
 # Session-only scan state (paper account and trade records are persisted separately).
@@ -124,6 +127,7 @@ for _key, _defaults in [("scan_results", {"HA Micro": [], "5-Candle Breakout": [
 init_session("pump_results", [])
 init_session("pump_errors", [])
 init_session("pump_checked", None)
+init_session("liquidity_selected_coins", COINS.copy())
 
 with st.sidebar:
     st.header("⚙️ Settings")
@@ -329,21 +333,9 @@ def analyze_liquidity_sweep(symbol):
     else:
         signal = "WAIT"
 
-    # Fetch current ticker price for live monitoring of distance to the 15m liquidity levels.
-    live_price = get_price(symbol)
-    distance_low_pct = (live_price / liq_low - 1) * 100 if liq_low else None
-    distance_high_pct = (liq_high / live_price - 1) * 100 if live_price else None
-    low_proximity = (
-        "🔴 BELOW LIQUIDITY LOW" if live_price < liq_low else
-        ("🟠 NEAR LOW (≤0.30%)" if distance_low_pct <= 0.30 else "🟢 ABOVE LOW")
-    )
-
     return {
         "Coin": symbol, "Priority": "FOCUS 10", "Signal": signal, "Score": score,
-        "Live Price": live_price,
-        "15m Liquidity Low": liq_low, "Distance to Low (%)": round(distance_low_pct, 3),
-        "Low Proximity": low_proximity,
-        "15m Liquidity High": liq_high, "Distance to High (%)": round(distance_high_pct, 3) if distance_high_pct is not None else None,
+        "15m Liquidity Low": liq_low, "15m Liquidity High": liq_high,
         "5m Sweep": bool(sweep), "5m Reclaim": bool(reclaim),
         "Sweep Low": sweep_low, "5m Volume OK": bool(volume_ok5),
         "1m Bullish": bool(bullish_1m), "1m Breakout": bool(breakout_1m),
@@ -351,6 +343,19 @@ def analyze_liquidity_sweep(symbol):
         "Chart": f"https://www.tradingview.com/chart/?symbol=BINANCE:{symbol}"
     }
 
+
+@st.cache_data(ttl=3600)
+def get_available_usdt_symbols():
+    """Return Binance Spot trading USDT pairs for Liquidity Sweep custom selection."""
+    r = requests.get(f"{BASE}/exchangeInfo", timeout=15)
+    r.raise_for_status()
+    data = r.json()
+    excluded_suffixes = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
+    symbols = [x["symbol"] for x in data.get("symbols", [])
+               if x.get("status") == "TRADING" and x.get("quoteAsset") == "USDT"
+               and x.get("isSpotTradingAllowed", True)
+               and not x["symbol"].endswith(excluded_suffixes)]
+    return sorted(symbols)
 
 @st.cache_data(ttl=15)
 def get_top_volume_symbols(limit=30):
@@ -437,7 +442,26 @@ st.subheader("🔎 Choose and run a scanner")
 scanner_name = st.radio("Scanner", ["HA Micro", "5-Candle Breakout", "HA Early Momentum", "Liquidity Sweep Pro"], horizontal=True)
 if scanner_name == "Liquidity Sweep Pro":
     st.caption("Liquidity Sweep Pro · 15m liquidity levels → 5m sweep/reclaim → 1m bullish breakout + volume confirmation. Long-only spot setup; experimental paper signal.")
-scan_coins = MOMENTUM_COINS if scanner_name == "HA Early Momentum" else COINS
+if scanner_name == "Liquidity Sweep Pro":
+    st.markdown("### 🪙 Liquidity Sweep — Your Coin Selection (max 30)")
+    try:
+        available_liquidity_symbols = get_available_usdt_symbols()
+    except Exception as symbol_error:
+        st.warning(f"Could not load Binance USDT symbol list. Existing selected coins remain available. ({symbol_error})")
+        available_liquidity_symbols = sorted(set(COINS + st.session_state.liquidity_selected_coins))
+    selected_current = [c for c in st.session_state.liquidity_selected_coins if c in available_liquidity_symbols]
+    chosen_liquidity_coins = st.multiselect(
+        "Select up to 30 USDT coins for Liquidity Sweep Pro only",
+        options=available_liquidity_symbols,
+        default=selected_current,
+        max_selections=30,
+        key="liquidity_selected_coins",
+        help="This custom list affects only Liquidity Sweep Pro. The other scanners keep their original coin lists."
+    )
+    st.caption(f"Selected: {len(chosen_liquidity_coins)}/30 coins. This selection is saved with your paper-account settings.")
+    scan_coins = chosen_liquidity_coins
+else:
+    scan_coins = MOMENTUM_COINS if scanner_name == "HA Early Momentum" else COINS
 sc1, sc2, sc3 = st.columns([1, 1, 2])
 with sc1:
     if st.button(f"▶ Start {scanner_name}", use_container_width=True): st.session_state.scanner_running[scanner_name] = True
@@ -445,26 +469,29 @@ with sc2:
     if st.button(f"⏹ Stop {scanner_name}", use_container_width=True): st.session_state.scanner_running[scanner_name] = False
 with sc3:
     if st.button(f"🔍 Scan {scanner_name} now", use_container_width=True):
-        st.session_state.scanner_running[scanner_name] = True
-        get_klines.clear()
-        results, errors = [], []
-        progress = st.progress(0)
-        for i, coin in enumerate(scan_coins):
-            try:
-                if scanner_name == "HA Micro": results.append(analyze_ha(coin))
-                elif scanner_name == "5-Candle Breakout": results.append(analyze_block(coin))
-                elif scanner_name == "HA Early Momentum": results.append(analyze_early_momentum(coin))
-                else: results.append(analyze_liquidity_sweep(coin))
-            except Exception as exc: errors.append(f"{coin}: {exc}")
-            progress.progress((i+1)/len(scan_coins))
-        progress.empty()
-        results.sort(key=lambda x: -x["Score"])
-        st.session_state.scan_results[scanner_name] = results
-        st.session_state.scan_errors[scanner_name] = errors
-        st.session_state.scan_time[scanner_name] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        st.rerun()
+        if scanner_name == "Liquidity Sweep Pro" and not scan_coins:
+            st.warning("Select at least one coin for Liquidity Sweep Pro before scanning.")
+        else:
+            st.session_state.scanner_running[scanner_name] = True
+            get_klines.clear()
+            results, errors = [], []
+            progress = st.progress(0)
+            for i, coin in enumerate(scan_coins):
+                try:
+                    if scanner_name == "HA Micro": results.append(analyze_ha(coin))
+                    elif scanner_name == "5-Candle Breakout": results.append(analyze_block(coin))
+                    elif scanner_name == "HA Early Momentum": results.append(analyze_early_momentum(coin))
+                    else: results.append(analyze_liquidity_sweep(coin))
+                except Exception as exc: errors.append(f"{coin}: {exc}")
+                progress.progress((i+1)/len(scan_coins))
+            progress.empty()
+            results.sort(key=lambda x: -x["Score"])
+            st.session_state.scan_results[scanner_name] = results
+            st.session_state.scan_errors[scanner_name] = errors
+            st.session_state.scan_time[scanner_name] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            st.rerun()
 
-if auto_refresh and st.session_state.scanner_running[scanner_name]:
+if auto_refresh and st.session_state.scanner_running[scanner_name] and scan_coins:
     scan_interval_seconds = liquidity_scan_minutes * 60 if scanner_name == "Liquidity Sweep Pro" else refresh_sec
     @st.fragment(run_every=scan_interval_seconds)
     def auto_scan_fragment():
