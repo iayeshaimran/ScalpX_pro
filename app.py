@@ -135,7 +135,8 @@ with st.sidebar:
                              help="Fixed mode exits at target/stop. Trailing mode lets profit run after activation, then sells on a pullback; safety stop remains active.")
     trail_activation_pct = st.number_input("Trailing activation profit (%)", min_value=0.05, max_value=10.0, value=float(st.session_state.setting_trail_activation_pct), step=0.05)
     trail_distance_pct = st.number_input("Trailing distance from peak (%)", min_value=0.05, max_value=10.0, value=float(st.session_state.setting_trail_distance_pct), step=0.05)
-    refresh_sec = st.selectbox("Scanner refresh interval", [5, 10, 15, 30], index=1)
+    refresh_sec = st.selectbox("Other scanners refresh interval (seconds)", [5, 10, 15, 30], index=1)
+    liquidity_scan_minutes = st.selectbox("Liquidity Sweep scan interval (minutes)", [1, 2, 3, 5], index=0, help="Liquidity Sweep Pro will auto-scan at this interval while running and auto-refresh is enabled.")
     auto_refresh = st.checkbox("Auto-refresh active scanner", value=False)
     monitor_sec = st.selectbox("Open-trade monitor interval", [2, 3, 5, 10], index=1)
     st.caption("Paper account saves to a local SQLite file. The laptop must stay awake for monitoring to continue.")
@@ -452,7 +453,8 @@ with sc3:
         st.rerun()
 
 if auto_refresh and st.session_state.scanner_running[scanner_name]:
-    @st.fragment(run_every=refresh_sec)
+    scan_interval_seconds = liquidity_scan_minutes * 60 if scanner_name == "Liquidity Sweep Pro" else refresh_sec
+    @st.fragment(run_every=scan_interval_seconds)
     def auto_scan_fragment():
         results, errors = [], []
         for coin in scan_coins:
