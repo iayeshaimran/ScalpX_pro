@@ -37,7 +37,8 @@ def default_state():
         "positions": [],
         "history": {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": []},
         "monitor_messages": [],
-        "settings": {"target_pct": 0.30, "stop_pct": 0.20, "amount": 1000.0, "fee_pct": 0.10}
+        "settings": {"target_pct": 0.30, "stop_pct": 0.20, "amount": 1000.0, "fee_pct": 0.10,
+                     "exit_mode": "Fixed TP/SL", "trail_activation_pct": 0.30, "trail_distance_pct": 0.30}
     }
 
 def load_saved_state():
@@ -70,6 +71,9 @@ def save_state_to_db():
             "stop_pct": float(st.session_state.get("setting_stop_pct", 0.20)),
             "amount": float(st.session_state.get("setting_amount", 1000.0)),
             "fee_pct": float(st.session_state.get("setting_fee_pct", 0.10)),
+            "exit_mode": st.session_state.get("setting_exit_mode", "Fixed TP/SL"),
+            "trail_activation_pct": float(st.session_state.get("setting_trail_activation_pct", 0.30)),
+            "trail_distance_pct": float(st.session_state.get("setting_trail_distance_pct", 0.30)),
         }
     }
     with db_connect() as conn:
@@ -95,6 +99,9 @@ if "persistence_initialized" not in st.session_state:
     st.session_state.setting_stop_pct = saved["settings"]["stop_pct"]
     st.session_state.setting_amount = saved["settings"]["amount"]
     st.session_state.setting_fee_pct = saved["settings"]["fee_pct"]
+    st.session_state.setting_exit_mode = saved["settings"].get("exit_mode", "Fixed TP/SL")
+    st.session_state.setting_trail_activation_pct = saved["settings"].get("trail_activation_pct", 0.30)
+    st.session_state.setting_trail_distance_pct = saved["settings"].get("trail_distance_pct", 0.30)
     st.session_state.persistence_initialized = True
 
 # Session-only scan state (paper account and trade records are persisted separately).
@@ -124,6 +131,10 @@ with st.sidebar:
     stop_pct = st.number_input("Stop loss %", min_value=0.05, max_value=5.0, value=float(st.session_state.setting_stop_pct), step=0.05)
     amount = st.number_input("Paper trade amount (USDT)", min_value=5.0, value=float(st.session_state.setting_amount), step=50.0)
     fee_pct = st.number_input("Simulated fee per side (%)", min_value=0.0, max_value=2.0, value=float(st.session_state.setting_fee_pct), step=0.01)
+    exit_mode = st.selectbox("Exit mode", ["Fixed TP/SL", "Trailing Profit + Safety SL"], index=0 if st.session_state.setting_exit_mode == "Fixed TP/SL" else 1,
+                             help="Fixed mode exits at target/stop. Trailing mode lets profit run after activation, then sells on a pullback; safety stop remains active.")
+    trail_activation_pct = st.number_input("Trailing activation profit (%)", min_value=0.05, max_value=10.0, value=float(st.session_state.setting_trail_activation_pct), step=0.05)
+    trail_distance_pct = st.number_input("Trailing distance from peak (%)", min_value=0.05, max_value=10.0, value=float(st.session_state.setting_trail_distance_pct), step=0.05)
     refresh_sec = st.selectbox("Scanner refresh interval", [5, 10, 15, 30], index=1)
     auto_refresh = st.checkbox("Auto-refresh active scanner", value=False)
     monitor_sec = st.selectbox("Open-trade monitor interval", [2, 3, 5, 10], index=1)
@@ -134,6 +145,9 @@ st.session_state.setting_target_pct = target_pct
 st.session_state.setting_stop_pct = stop_pct
 st.session_state.setting_amount = amount
 st.session_state.setting_fee_pct = fee_pct
+st.session_state.setting_exit_mode = exit_mode
+st.session_state.setting_trail_activation_pct = trail_activation_pct
+st.session_state.setting_trail_distance_pct = trail_distance_pct
 save_state_to_db()
 
 @st.cache_data(ttl=2)
@@ -152,6 +166,15 @@ def get_price(symbol):
     r = requests.get(f"{BASE}/ticker/price", params={"symbol": symbol}, timeout=10)
     r.raise_for_status()
     return float(r.json()["price"])
+
+# Uncached quote for a button-click paper entry, so entry is based on a fresh quote.
+def get_fresh_price(symbol):
+    r = requests.get(f"{BASE}/ticker/price", params={"symbol": symbol}, timeout=10)
+    r.raise_for_status()
+    price = float(r.json()["price"])
+    if not price or price <= 0:
+        raise ValueError("Invalid live quote; paper buy cancelled.")
+    return price
 
 def heikin_ashi(df):
     ha = pd.DataFrame(index=df.index)
@@ -303,8 +326,22 @@ def trade_monitor():
     for pos in st.session_state.positions[:]:
         try:
             current = get_price(pos["Coin"])
-            reason = "TARGET" if current >= pos["Target"] else ("STOP LOSS" if current <= pos["Stop"] else None)
-            checked.append({"Coin": pos["Coin"], "Price": current, "Target": pos["Target"], "Stop": pos["Stop"], "Status": reason or "OPEN"})
+            # Track the highest price since entry for trailing-profit protection.
+            pos["Peak Price"] = max(float(pos.get("Peak Price", pos["Entry"])), current)
+            trailing_active = bool(pos.get("Trailing Enabled", False)) and current >= float(pos["Entry"]) * (1 + float(pos.get("Trail Activation %", trail_activation_pct))/100)
+            if trailing_active:
+                pos["Trailing Active"] = True
+            trail_stop = float(pos["Peak Price"]) * (1 - float(pos.get("Trail Distance %", trail_distance_pct))/100) if pos.get("Trailing Active", False) else None
+            # Initial safety stop is retained in trailing mode; fixed target only applies in fixed mode.
+            if pos.get("Trailing Enabled", False):
+                reason = "TRAILING STOP" if trail_stop is not None and current <= trail_stop else ("SAFETY STOP" if current <= pos["Stop"] else None)
+                active_stop = max(float(pos["Stop"]), trail_stop) if trail_stop is not None else float(pos["Stop"])
+            else:
+                reason = "TARGET" if current >= pos["Target"] else ("STOP LOSS" if current <= pos["Stop"] else None)
+                active_stop = float(pos["Stop"])
+            checked.append({"Coin": pos["Coin"], "Price": current, "Target": pos["Target"], "Stop": active_stop,
+                           "Peak Price": pos.get("Peak Price", pos["Entry"]), "Trailing": "ACTIVE" if pos.get("Trailing Active", False) else ("ON / WAITING" if pos.get("Trailing Enabled", False) else "OFF"), "Status": reason or "OPEN"})
+            save_state_to_db()
             if reason:
                 close_position(pos, current, reason)
         except Exception as exc:
@@ -410,7 +447,8 @@ if results:
         with c4:
             if st.button(f"🟢 BUY {r['Coin']}", key=f"manual_buy_{scanner_name}_{r['Coin']}", use_container_width=True):
                 try:
-                    price = get_price(r["Coin"])
+                    # Fetch a fresh, uncached quote at the instant BUY is clicked.
+                    price = get_fresh_price(r["Coin"])
                     buy_fee = amount * fee_pct / 100
                     debit = amount + buy_fee
                     already_open = any(p["Coin"] == r["Coin"] and p["Strategy"] == scanner_name for p in st.session_state.positions)
@@ -424,6 +462,9 @@ if results:
                         st.session_state.positions.append({"Coin": r["Coin"], "Strategy": scanner_name, "Entry": price,
                             "Quantity": qty, "Amount": amount, "Buy Fee": buy_fee,
                             "Target": price*(1+target_pct/100), "Stop": price*(1-stop_pct/100),
+                            "Peak Price": price, "Trailing Enabled": exit_mode == "Trailing Profit + Safety SL",
+                            "Trailing Active": False, "Trail Activation %": trail_activation_pct,
+                            "Trail Distance %": trail_distance_pct,
                             "Opened": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
                         save_state_to_db()
                         st.success(f"Paper BUY opened: {r['Coin']} @ {price:.8f}")
@@ -441,7 +482,7 @@ cols = st.columns(4)
 cols[0].metric("Available balance", f"{st.session_state.balance:.2f} USDT")
 cols[1].metric("Open positions", len(st.session_state.positions))
 cols[2].metric("Paper amount", f"{amount:.2f} USDT")
-cols[3].metric("Target / Stop", f"+{target_pct:.2f}% / -{stop_pct:.2f}%")
+cols[3].metric("Exit mode / Target·Stop", f"{exit_mode} · +{target_pct:.2f}% / -{stop_pct:.2f}%")
 
 st.subheader("📌 Open Paper Positions")
 if st.session_state.positions:
@@ -450,7 +491,9 @@ if st.session_state.positions:
         try:
             price = get_price(p["Coin"])
             est_pnl = p["Quantity"]*price - p["Amount"] - p["Buy Fee"] - (p["Quantity"]*price*fee_pct/100)
-            live_rows.append({**p, "Live Price": price, "Estimated P/L": est_pnl,
+            trail_active = bool(p.get("Trailing Active", False))
+            trail_px = p.get("Peak Price", p["Entry"]) * (1 - p.get("Trail Distance %", trail_distance_pct)/100) if p.get("Trailing Enabled", False) and trail_active else None
+            live_rows.append({**p, "Live Price": price, "Trailing Stop Price": trail_px, "Trailing Status": "ACTIVE" if trail_active else ("WAITING" if p.get("Trailing Enabled", False) else "OFF"), "Estimated P/L": est_pnl,
                               "Chart": f"https://www.tradingview.com/chart/?symbol=BINANCE:{p['Coin']}"})
         except Exception as exc:
             live_rows.append({**p, "Price error": str(exc)})
