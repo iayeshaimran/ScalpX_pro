@@ -329,9 +329,21 @@ def analyze_liquidity_sweep(symbol):
     else:
         signal = "WAIT"
 
+    # Fetch current ticker price for live monitoring of distance to the 15m liquidity levels.
+    live_price = get_price(symbol)
+    distance_low_pct = (live_price / liq_low - 1) * 100 if liq_low else None
+    distance_high_pct = (liq_high / live_price - 1) * 100 if live_price else None
+    low_proximity = (
+        "🔴 BELOW LIQUIDITY LOW" if live_price < liq_low else
+        ("🟠 NEAR LOW (≤0.30%)" if distance_low_pct <= 0.30 else "🟢 ABOVE LOW")
+    )
+
     return {
         "Coin": symbol, "Priority": "FOCUS 10", "Signal": signal, "Score": score,
-        "15m Liquidity Low": liq_low, "15m Liquidity High": liq_high,
+        "Live Price": live_price,
+        "15m Liquidity Low": liq_low, "Distance to Low (%)": round(distance_low_pct, 3),
+        "Low Proximity": low_proximity,
+        "15m Liquidity High": liq_high, "Distance to High (%)": round(distance_high_pct, 3) if distance_high_pct is not None else None,
         "5m Sweep": bool(sweep), "5m Reclaim": bool(reclaim),
         "Sweep Low": sweep_low, "5m Volume OK": bool(volume_ok5),
         "1m Bullish": bool(bullish_1m), "1m Breakout": bool(breakout_1m),
