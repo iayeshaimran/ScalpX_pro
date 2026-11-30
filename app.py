@@ -35,7 +35,7 @@ def default_state():
         "balance": 10000.0,
         "initial_balance": 10000.0,
         "positions": [],
-        "history": {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": []},
+        "history": {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": [], "Liquidity Sweep Pro": []},
         "monitor_messages": [],
         "settings": {"target_pct": 0.30, "stop_pct": 0.20, "amount": 1000.0, "fee_pct": 0.10,
                      "exit_mode": "Fixed TP/SL", "trail_activation_pct": 0.30, "trail_distance_pct": 0.30}
@@ -109,16 +109,16 @@ def init_session(key, value):
     if key not in st.session_state:
         st.session_state[key] = value
 
-init_session("scan_results", {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": []})
-init_session("scan_errors", {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": []})
-init_session("scanner_running", {"HA Micro": False, "5-Candle Breakout": False, "HA Early Momentum": False})
-init_session("scan_time", {"HA Micro": None, "5-Candle Breakout": None, "HA Early Momentum": None})
+init_session("scan_results", {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": [], "Liquidity Sweep Pro": []})
+init_session("scan_errors", {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": [], "Liquidity Sweep Pro": []})
+init_session("scanner_running", {"HA Micro": False, "5-Candle Breakout": False, "HA Early Momentum": False, "Liquidity Sweep Pro": False})
+init_session("scan_time", {"HA Micro": None, "5-Candle Breakout": None, "HA Early Momentum": None, "Liquidity Sweep Pro": None})
 init_session("monitor_last_check", None)
 # Ensure keys are present when upgrading an older Streamlit session.
-for _key, _defaults in [("scan_results", {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": []}),
-                         ("scan_errors", {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": []}),
-                         ("scanner_running", {"HA Micro": False, "5-Candle Breakout": False, "HA Early Momentum": False}),
-                         ("scan_time", {"HA Micro": None, "5-Candle Breakout": None, "HA Early Momentum": None})]:
+for _key, _defaults in [("scan_results", {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": [], "Liquidity Sweep Pro": []}),
+                         ("scan_errors", {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": [], "Liquidity Sweep Pro": []}),
+                         ("scanner_running", {"HA Micro": False, "5-Candle Breakout": False, "HA Early Momentum": False, "Liquidity Sweep Pro": False}),
+                         ("scan_time", {"HA Micro": None, "5-Candle Breakout": None, "HA Early Momentum": None, "Liquidity Sweep Pro": None})]:
     for _name, _value in _defaults.items():
         st.session_state[_key].setdefault(_name, _value)
 init_session("pump_results", [])
@@ -276,6 +276,69 @@ def analyze_early_momentum(symbol):
     score = (25 if green_live else 0) + (20 if prev_red else 0) + (20 if body_ratio >= .42 else 10 if body_ratio >= .22 else 0) + (15 if volume_ratio >= 1.15 else 0) + (10 if soft_trend_ok else 0) + (10 if greens <= 2 else 0)
     return {"Coin":symbol, "Signal":signal, "Score":score, "Price":float(raw_live.close), "Live HA Green":green_live, "Green Streak":greens, "Body %":round(body_ratio*100,1), "Upper Wick %":round(upper_ratio*100,1), "Volume x":round(volume_ratio,2), "Soft EMA20 Filter":soft_trend_ok, "Chart":f"https://www.tradingview.com/chart/?symbol=BINANCE:{symbol}"}
 
+def analyze_liquidity_sweep(symbol):
+    """Liquidity Sweep Pro: 15m levels, 5m sweep/reclaim, 1m entry confirmation."""
+    df15 = get_klines(symbol, "15m", 80)
+    df5 = get_klines(symbol, "5m", 80)
+    df1 = get_klines(symbol, "1m", 80)
+    if min(len(df15), len(df5), len(df1)) < 25:
+        raise ValueError("Not enough multi-timeframe candles")
+
+    # Levels from closed 15m candles, excluding the currently forming candle.
+    closed15 = df15.iloc[:-1]
+    level_window = closed15.iloc[-20:]
+    liq_low = float(level_window.low.min())
+    liq_high = float(level_window.high.max())
+
+    # Look for a 5m candle in the last three CLOSED candles that swept a level
+    # and reclaimed it by closing back above the prior 15m swing-low area.
+    closed5 = df5.iloc[:-1]
+    recent5 = closed5.iloc[-3:]
+    sweep_rows = recent5[recent5.low < liq_low]
+    sweep = not sweep_rows.empty
+    sweep_low = float(sweep_rows.low.min()) if sweep else None
+    reclaim = sweep and float(sweep_rows.iloc[-1].close) > liq_low
+    sweep_volume = float(sweep_rows.iloc[-1].volume) if sweep else 0.0
+    vol_avg5 = float(closed5.volume.iloc[-20:].mean())
+    volume_ok5 = sweep and sweep_volume >= vol_avg5
+
+    # 1m entry confirmation: latest CLOSED candle bullish and closes above prior 1m high.
+    closed1 = df1.iloc[:-1]
+    last1, prev1 = closed1.iloc[-1], closed1.iloc[-2]
+    bullish_1m = float(last1.close) > float(last1.open)
+    breakout_1m = float(last1.close) > float(prev1.high)
+    vol_avg1 = float(closed1.volume.iloc[-20:].mean())
+    volume_ok1 = float(last1.volume) >= vol_avg1
+    confirm = bullish_1m and breakout_1m and volume_ok1
+
+    score = 0
+    if sweep: score += 30
+    if reclaim: score += 25
+    if volume_ok5: score += 15
+    if bullish_1m: score += 10
+    if breakout_1m: score += 10
+    if volume_ok1: score += 10
+
+    if sweep and reclaim and confirm:
+        signal = "🟢 CONFIRMED LIQUIDITY SWEEP BUY"
+    elif sweep and reclaim:
+        signal = "🟡 SWEEP RECLAIM WATCH"
+    elif sweep:
+        signal = "🟠 LIQUIDITY SWEPT — WAIT RECLAIM"
+    else:
+        signal = "WAIT"
+
+    return {
+        "Coin": symbol, "Priority": "FOCUS 10", "Signal": signal, "Score": score,
+        "15m Liquidity Low": liq_low, "15m Liquidity High": liq_high,
+        "5m Sweep": bool(sweep), "5m Reclaim": bool(reclaim),
+        "Sweep Low": sweep_low, "5m Volume OK": bool(volume_ok5),
+        "1m Bullish": bool(bullish_1m), "1m Breakout": bool(breakout_1m),
+        "1m Volume OK": bool(volume_ok1), "Price": float(last1.close),
+        "Chart": f"https://www.tradingview.com/chart/?symbol=BINANCE:{symbol}"
+    }
+
+
 @st.cache_data(ttl=15)
 def get_top_volume_symbols(limit=30):
     r=requests.get(f"{BASE}/ticker/24hr",timeout=15)
@@ -358,7 +421,9 @@ def trade_monitor():
         st.rerun()
 
 st.subheader("🔎 Choose and run a scanner")
-scanner_name = st.radio("Scanner", ["HA Micro", "5-Candle Breakout", "HA Early Momentum"], horizontal=True)
+scanner_name = st.radio("Scanner", ["HA Micro", "5-Candle Breakout", "HA Early Momentum", "Liquidity Sweep Pro"], horizontal=True)
+if scanner_name == "Liquidity Sweep Pro":
+    st.caption("Liquidity Sweep Pro · 15m liquidity levels → 5m sweep/reclaim → 1m bullish breakout + volume confirmation. Long-only spot setup; experimental paper signal.")
 scan_coins = MOMENTUM_COINS if scanner_name == "HA Early Momentum" else COINS
 sc1, sc2, sc3 = st.columns([1, 1, 2])
 with sc1:
@@ -375,7 +440,8 @@ with sc3:
             try:
                 if scanner_name == "HA Micro": results.append(analyze_ha(coin))
                 elif scanner_name == "5-Candle Breakout": results.append(analyze_block(coin))
-                else: results.append(analyze_early_momentum(coin))
+                elif scanner_name == "HA Early Momentum": results.append(analyze_early_momentum(coin))
+                else: results.append(analyze_liquidity_sweep(coin))
             except Exception as exc: errors.append(f"{coin}: {exc}")
             progress.progress((i+1)/len(scan_coins))
         progress.empty()
@@ -393,7 +459,8 @@ if auto_refresh and st.session_state.scanner_running[scanner_name]:
             try:
                 if scanner_name == "HA Micro": results.append(analyze_ha(coin))
                 elif scanner_name == "5-Candle Breakout": results.append(analyze_block(coin))
-                else: results.append(analyze_early_momentum(coin))
+                elif scanner_name == "HA Early Momentum": results.append(analyze_early_momentum(coin))
+                else: results.append(analyze_liquidity_sweep(coin))
             except Exception as exc: errors.append(f"{coin}: {exc}")
         results.sort(key=lambda x: -x["Score"])
         st.session_state.scan_results[scanner_name] = results
@@ -517,7 +584,7 @@ trade_monitor()
 
 st.subheader("📊 Strategy Results")
 all_history = []
-for strategy in ["HA Micro", "5-Candle Breakout", "HA Early Momentum"]:
+for strategy in ["HA Micro", "5-Candle Breakout", "HA Early Momentum", "Liquidity Sweep Pro"]:
     hist = st.session_state.history[strategy]
     all_history.extend(hist)
     with st.expander(f"{strategy} · {len(hist)} closed trades", expanded=False):
@@ -552,10 +619,10 @@ if st.button("♻️ Reset account to 10,000 USDT", disabled=not confirm_reset):
     st.session_state.balance = 10000.0
     st.session_state.initial_balance = 10000.0
     st.session_state.positions = []
-    st.session_state.history = {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": []}
+    st.session_state.history = {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": [], "Liquidity Sweep Pro": []}
     st.session_state.monitor_messages = []
-    st.session_state.scan_results = {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": []}
-    st.session_state.scan_errors = {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": []}
+    st.session_state.scan_results = {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": [], "Liquidity Sweep Pro": []}
+    st.session_state.scan_errors = {"HA Micro": [], "5-Candle Breakout": [], "HA Early Momentum": [], "Liquidity Sweep Pro": []}
     save_state_to_db()
     st.success("Paper account reset to 10,000 USDT and saved.")
     st.rerun()
